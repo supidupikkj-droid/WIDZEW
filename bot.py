@@ -221,7 +221,7 @@ async def ticketsetup(interaction: discord.Interaction):
     await interaction.response.send_message("Panel ticketów został wysłany!", ephemeral=True)
 
 # --- URUCHOMIENIE ---
-TOKEN = os.getenv("DISCORD_TOKEN")
+TOKEN = os.getenv("MTU4Mzk1ODM4Njc4Mzk0NDg4OA.GAQxCw.JXouD3ZFmxVDdQtPUIvvP-g4VtZMg6rM8dmE7A")
 if not TOKEN:
     raise ValueError("Brak zmiennej środowiskowej DISCORD_TOKEN!")
 
