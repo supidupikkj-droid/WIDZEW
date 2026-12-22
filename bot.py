@@ -9,6 +9,47 @@ DATA_FILE = "data.json"
 APPS_FILE = "applications.json"
 activity_lock = asyncio.Lock()
 
+# --- KONFIGURACJA STANOWISK DO PODAŃ (maks. 5 pytań na stanowisko) ---
+APPLICATION_POSITIONS = {
+    "mlynowy": {
+        "label": "Młynowy / Capo",
+        "description": "Prowadzenie dopingu na sektorze",
+        "emoji": "📢",
+        "questions": [
+            {
+                "label": "Imię i wiek",
+                "placeholder": "np. Kuba, 16 lat",
+                "style": discord.TextStyle.short,
+                "max_length": 100
+            },
+            {
+                "label": "Czy masz doświadczenie jako młynowy/capo?",
+                "placeholder": "Opisz, gdzie i jak długo prowadziłeś doping...",
+                "style": discord.TextStyle.paragraph,
+                "max_length": 1000
+            },
+            {
+                "label": "Czy masz sprawny mikrofon i nie krępujesz się?",
+                "placeholder": "Tak/Nie + krótki opis",
+                "style": discord.TextStyle.short,
+                "max_length": 200
+            },
+            {
+                "label": "Jakie przyśpiewki znasz / jak rozkręcisz młyn?",
+                "placeholder": "Napisz jak utrzymasz doping przez cały mecz...",
+                "style": discord.TextStyle.paragraph,
+                "max_length": 1000
+            },
+            {
+                "label": "Ile czasu możesz poświęcić na mecze/akcje?",
+                "placeholder": "np. 2-3 godziny dziennie, wszystkie mecze",
+                "style": discord.TextStyle.short,
+                "max_length": 200
+            }
+        ]
+    }
+}
+
 def load_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -84,7 +125,6 @@ class ActivityButtonView(discord.ui.View):
             save_data(data)
             total = len(data["activity_users"])
 
-            # Jeśli kliknięto na PV (DM)
             if interaction.guild is None:
                 button.disabled = True
                 button.label = "Aktywność potwierdzona"
@@ -95,7 +135,6 @@ class ActivityButtonView(discord.ui.View):
                 )
                 await update_activity_channel_message(data)
             else:
-                # Jeśli kliknięto na kanale — od razu aktualizujemy embed bezpośrednio w odpowiedzi
                 embed = build_activity_embed(data.get("text", ""), total)
                 await interaction.response.edit_message(embed=embed, view=ActivityButtonView())
                 await interaction.followup.send(
@@ -193,7 +232,7 @@ class ApplicationReviewView(discord.ui.View):
 
         guild = interaction.guild
         member = guild.get_member(sub["user_id"])
-        role = guild.get_role(sub["role_id"])
+        role = guild.get_role(sub["role_id"]) if sub.get("role_id") else None
 
         role_info = ""
         if member and role:
@@ -260,36 +299,25 @@ class ApplicationReviewView(discord.ui.View):
         apps["submissions"].pop(msg_id, None)
         save_apps(apps)
 
-# --- FORMULARZ PODANIA (MODAL) ---
+# --- DYNAMICZNY FORMULARZ PODANIA (MODAL) ---
 class ApplicationModal(discord.ui.Modal):
-    def __init__(self, config: dict):
-        super().__init__(title=f"Podanie: {config['nazwa'][:35]}")
+    def __init__(self, position_key: str, position_data: dict, config: dict):
+        super().__init__(title=f"Podanie: {position_data['label'][:35]}")
+        self.position_key = position_key
+        self.position_data = position_data
         self.config = config
+        self.inputs = []
 
-        self.name_age = discord.ui.TextInput(
-            label="Imię i wiek",
-            placeholder="np. Kuba, 16 lat",
-            required=True,
-            max_length=100
-        )
-        self.why_you = discord.ui.TextInput(
-            label="Dlaczego chcesz dołączyć?",
-            style=discord.TextStyle.paragraph,
-            placeholder="Napisz coś o sobie i dlaczego mamy Cię wybrać...",
-            required=True,
-            max_length=1000
-        )
-        self.experience = discord.ui.TextInput(
-            label="Doświadczenie",
-            style=discord.TextStyle.paragraph,
-            placeholder="Czy pełniłeś już taką rolę wcześniej?",
-            required=True,
-            max_length=1000
-        )
-
-        self.add_item(self.name_age)
-        self.add_item(self.why_you)
-        self.add_item(self.experience)
+        for q in position_data["questions"][:5]:
+            ti = discord.ui.TextInput(
+                label=q["label"][:45],
+                placeholder=q.get("placeholder", ""),
+                style=q.get("style", discord.TextStyle.short),
+                required=True,
+                max_length=q.get("max_length", 1000)
+            )
+            self.inputs.append((q["label"], ti))
+            self.add_item(ti)
 
     async def on_submit(self, interaction: discord.Interaction):
         log_channel = interaction.guild.get_channel(self.config["log_channel_id"])
@@ -299,53 +327,77 @@ class ApplicationModal(discord.ui.Modal):
             )
             return
 
+        role_id = self.config.get("roles", {}).get(self.position_key)
+
         embed = discord.Embed(
-            title=f"Nowe podanie: {self.config['nazwa']}",
+            title=f"Nowe podanie: {self.position_data['label']}",
             color=discord.Color.gold()
         )
         embed.set_author(
             name=f"{interaction.user} ({interaction.user.id})",
             icon_url=interaction.user.display_avatar.url
         )
-        embed.add_field(name="Imię i wiek", value=self.name_age.value, inline=False)
-        embed.add_field(name="Dlaczego Ty?", value=self.why_you.value, inline=False)
-        embed.add_field(name="Doświadczenie", value=self.experience.value, inline=False)
-        embed.set_footer(text=f"Rola do nadania: ID {self.config['role_id']}")
+        for label, ti in self.inputs:
+            embed.add_field(name=label, value=ti.value, inline=False)
+        if role_id:
+            embed.set_footer(text=f"Rola do nadania: ID {role_id}")
 
         log_msg = await log_channel.send(embed=embed, view=ApplicationReviewView())
 
         apps = load_apps()
         apps["submissions"][str(log_msg.id)] = {
             "user_id": interaction.user.id,
-            "role_id": self.config["role_id"],
-            "nazwa": self.config["nazwa"]
+            "role_id": role_id,
+            "nazwa": self.position_data["label"]
         }
         save_apps(apps)
 
         await interaction.response.send_message(
-            f"✅ Twoje podanie na **{self.config['nazwa']}** zostało wysłane! Otrzymasz wiadomość na PV po rozpatrzeniu.",
+            f"✅ Twoje podanie na **{self.position_data['label']}** zostało wysłane! Otrzymasz wiadomość na PV po rozpatrzeniu.",
             ephemeral=True
         )
 
-# --- PRZYCISK OTWARCIA FORMULARZA PODANIA ---
-class ApplicationPanelView(discord.ui.View):
+# --- ROZWIJANE MENU WYBORU STANOWISKA ---
+class ApplicationSelect(discord.ui.Select):
     def __init__(self):
-        super().__init__(timeout=None)
+        options = [
+            discord.SelectOption(
+                label=data["label"],
+                value=key,
+                description=data.get("description", ""),
+                emoji=data.get("emoji")
+            )
+            for key, data in APPLICATION_POSITIONS.items()
+        ]
+        super().__init__(
+            placeholder="Wybierz stanowisko, na które chcesz złożyć podanie...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id="app_position_select"
+        )
 
-    @discord.ui.button(
-        label="Złóż podanie",
-        style=discord.ButtonStyle.primary,
-        custom_id="app_open_modal_btn",
-        emoji="📝"
-    )
-    async def open_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def callback(self, interaction: discord.Interaction):
         apps = load_apps()
         config = apps["configs"].get(str(interaction.message.id))
         if not config:
-            await interaction.response.send_message("Konfiguracja tego podania nie została znaleziona.", ephemeral=True)
+            await interaction.response.send_message(
+                "Konfiguracja tego panelu podań nie została znaleziona.", ephemeral=True
+            )
             return
 
-        await interaction.response.send_modal(ApplicationModal(config))
+        selected_key = self.values[0]
+        position_data = APPLICATION_POSITIONS.get(selected_key)
+        if not position_data:
+            await interaction.response.send_message("To stanowisko nie jest już dostępne.", ephemeral=True)
+            return
+
+        await interaction.response.send_modal(ApplicationModal(selected_key, position_data, config))
+
+class ApplicationPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(ApplicationSelect())
 
 # --- EVENT: ON_READY ---
 @bot.event
@@ -522,38 +574,37 @@ async def wiadomosc(
         )
 
 # --- KOMENDA: /podaniesetup ---
-@bot.tree.command(name="podaniesetup", description="Wysyła panel do składania podań z rolą do nadania i kanałem logów")
+@bot.tree.command(name="podaniesetup", description="Wysyła jeden panel podań z menu wyboru stanowiska")
 @app_commands.describe(
-    nazwa="Nazwa podania (np. Moderator, Helper, Członek)",
-    rola="Rola, którą bot nada po przyjęciu podania",
     kanal_logow="Kanał, na który będą przychodzić wypełnione podania do akceptacji",
-    opis="Opcjonalny opis na panelu podania"
+    rola_mlynowy="Rola, którą bot nada po przyjęciu podania na Młynowego / Capo",
+    opis="Opcjonalny opis na panelu podań"
 )
 @app_commands.checks.has_permissions(administrator=True)
 async def podaniesetup(
     interaction: discord.Interaction,
-    nazwa: str,
-    rola: discord.Role,
     kanal_logow: discord.TextChannel,
-    opis: str = "Kliknij przycisk poniżej, aby wypełnić formularz podania."
+    rola_mlynowy: discord.Role,
+    opis: str = "Wybierz z listy poniżej stanowisko, na które chcesz złożyć podanie."
 ):
     embed = discord.Embed(
-        title=f"Podanie: {nazwa}",
-        description=f"{opis}\n\n**Rola po przyjęciu:** {rola.mention}",
+        title="Podania",
+        description=opis,
         color=discord.Color.blue()
     )
     panel_msg = await interaction.channel.send(embed=embed, view=ApplicationPanelView())
 
     apps = load_apps()
     apps["configs"][str(panel_msg.id)] = {
-        "nazwa": nazwa,
-        "role_id": rola.id,
-        "log_channel_id": kanal_logow.id
+        "log_channel_id": kanal_logow.id,
+        "roles": {
+            "mlynowy": rola_mlynowy.id
+        }
     }
     save_apps(apps)
 
     await interaction.response.send_message(
-        f"✅ Panel podania **{nazwa}** wysłany! Podania będą trafiać na {kanal_logow.mention}.",
+        f"✅ Panel podań wysłany! Podania będą trafiać na {kanal_logow.mention}.",
         ephemeral=True
     )
 
