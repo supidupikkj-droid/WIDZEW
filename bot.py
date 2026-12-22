@@ -7,6 +7,7 @@ from discord.ext import commands
 
 DATA_FILE = "data.json"
 APPS_FILE = "applications.json"
+activity_lock = asyncio.Lock()
 
 def load_data():
     if os.path.exists(DATA_FILE):
@@ -28,6 +29,27 @@ def save_apps(data):
     with open(APPS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4)
 
+def build_activity_embed(text: str, total: int) -> discord.Embed:
+    embed = discord.Embed(
+        title="Sprawdzanie aktywności",
+        description=text or "Kliknij przycisk poniżej, aby potwierdzić aktywność!",
+        color=discord.Color.green()
+    )
+    embed.set_footer(text=f"Łącznie potwierdzono: {total} osób")
+    return embed
+
+async def update_activity_channel_message(data: dict):
+    if not data.get("channel_id") or not data.get("message_id"):
+        return
+    try:
+        channel = bot.get_channel(data["channel_id"]) or await bot.fetch_channel(data["channel_id"])
+        msg = await channel.fetch_message(data["message_id"])
+        total = len(data["activity_users"])
+        embed = build_activity_embed(data.get("text", ""), total)
+        await msg.edit(embed=embed, view=ActivityButtonView())
+    except Exception as e:
+        print(f"Błąd aktualizacji embeda aktywności: {e}")
+
 # Intenty wymagane do pobierania listy członków
 intents = discord.Intents.default()
 intents.members = True
@@ -47,49 +69,39 @@ class ActivityButtonView(discord.ui.View):
         emoji="✅"
     )
     async def check_activity(self, interaction: discord.Interaction, button: discord.ui.Button):
-        data = load_data()
-        user_id = interaction.user.id
+        async with activity_lock:
+            data = load_data()
+            user_id = interaction.user.id
 
-        if user_id in data["activity_users"]:
-            await interaction.response.send_message(
-                "Już wcześniej potwierdziłeś swoją aktywność!", ephemeral=True
-            )
-            return
-
-        data["activity_users"].append(user_id)
-        save_data(data)
-        total = len(data["activity_users"])
-
-        # Jeśli kliknięto na PV (DM), wyłącz przycisk tylko dla tej osoby
-        if interaction.guild is None:
-            button.disabled = True
-            button.label = "Aktywność potwierdzona"
-            await interaction.response.edit_message(view=self)
-            await interaction.followup.send(
-                f"Dzięki! Twoja aktywność została zapisana. Łącznie potwierdziło już: **{total}** osób.",
-                ephemeral=True
-            )
-        else:
-            # Jeśli kliknięto na kanale, nie wyłączaj przycisku dla innych
-            await interaction.response.send_message(
-                f"Dzięki! Twoja aktywność została zapisana. Łącznie potwierdziło już: **{total}** osób.",
-                ephemeral=True
-            )
-
-        # Aktualizacja licznika na wiadomości kanałowej (działa też po kliknięciu z PV)
-        if data.get("channel_id") and data.get("message_id"):
-            try:
-                channel = bot.get_channel(data["channel_id"]) or await bot.fetch_channel(data["channel_id"])
-                msg = await channel.fetch_message(data["message_id"])
-                embed = discord.Embed(
-                    title="Sprawdzanie aktywności",
-                    description=data.get("text", "Kliknij przycisk poniżej, aby potwierdzić aktywność!"),
-                    color=discord.Color.green()
+            if user_id in data["activity_users"]:
+                await interaction.response.send_message(
+                    f"Już wcześniej potwierdziłeś swoją aktywność! Łącznie potwierdziło: **{len(data['activity_users'])}** osób.",
+                    ephemeral=True
                 )
-                embed.set_footer(text=f"Łącznie potwierdzono: {total} osób")
-                await msg.edit(embed=embed, view=ActivityButtonView())
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                pass
+                return
+
+            data["activity_users"].append(user_id)
+            save_data(data)
+            total = len(data["activity_users"])
+
+            # Jeśli kliknięto na PV (DM)
+            if interaction.guild is None:
+                button.disabled = True
+                button.label = "Aktywność potwierdzona"
+                await interaction.response.edit_message(view=self)
+                await interaction.followup.send(
+                    f"Dzięki! Twoja aktywność została zapisana. Łącznie potwierdziło już: **{total}** osób.",
+                    ephemeral=True
+                )
+                await update_activity_channel_message(data)
+            else:
+                # Jeśli kliknięto na kanale — od razu aktualizujemy embed bezpośrednio w odpowiedzi
+                embed = build_activity_embed(data.get("text", ""), total)
+                await interaction.response.edit_message(embed=embed, view=ActivityButtonView())
+                await interaction.followup.send(
+                    f"Dzięki! Twoja aktywność została zapisana. Łącznie potwierdziło już: **{total}** osób.",
+                    ephemeral=True
+                )
 
 # --- WIDOK: ZAMKNIĘCIE TICKETU ---
 class CloseTicketView(discord.ui.View):
@@ -358,13 +370,7 @@ async def testaktywnosci(interaction: discord.Interaction, wiadomosc: str):
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
 
-    embed = discord.Embed(
-        title="Sprawdzanie aktywności",
-        description=wiadomosc,
-        color=discord.Color.green()
-    )
-    embed.set_footer(text="Łącznie potwierdzono: 0 osób")
-
+    embed = build_activity_embed(wiadomosc, 0)
     channel_msg = await interaction.channel.send(embed=embed, view=ActivityButtonView())
 
     save_data({
@@ -398,20 +404,24 @@ async def testaktywnosci(interaction: discord.Interaction, wiadomosc: str):
     )
 
 # --- KOMENDA: /aktywnosc_wyniki ---
-@bot.tree.command(name="aktywnosc_wyniki", description="Pokazuje ile osób kliknęło przycisk aktywności")
+@bot.tree.command(name="aktywnosc_wyniki", description="Pokazuje ile osób kliknęło przycisk aktywności i odświeża licznik na kanale")
 @app_commands.checks.has_permissions(administrator=True)
 async def aktywnosc_wyniki(interaction: discord.Interaction):
     data = load_data()
     count = len(data["activity_users"])
+    await update_activity_channel_message(data)
     await interaction.response.send_message(
-        f"📊 Łącznie aktywność potwierdziło: **{count}** osób.", ephemeral=True
+        f"📊 Łącznie aktywność potwierdziło: **{count}** osób (licznik na kanale został odświeżony).", ephemeral=True
     )
 
 # --- KOMENDA: /tiktok ---
-@bot.tree.command(name="tiktok", description="Wysyła link do TikToka każdemu na PV")
-@app_commands.describe(link="Link do filmu lub profilu na TikToku")
+@bot.tree.command(name="tiktok", description="Wysyła własną wiadomość i link do TikToka każdemu na PV")
+@app_commands.describe(
+    wiadomosc="Twoja wiadomość, która przyjdzie przed linkiem",
+    link="Link do filmu lub profilu na TikToku"
+)
 @app_commands.checks.has_permissions(administrator=True)
-async def tiktok(interaction: discord.Interaction, link: str):
+async def tiktok(interaction: discord.Interaction, wiadomosc: str, link: str):
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
 
@@ -423,7 +433,7 @@ async def tiktok(interaction: discord.Interaction, link: str):
             continue
         try:
             await member.send(
-                f"🔥 Nowy TikTok z serwera **{guild.name}**!\nSprawdź tutaj: {link}"
+                f"{wiadomosc}\n{link}\n*(Serwer: **{guild.name}**)*"
             )
             sent += 1
             await asyncio.sleep(1.2)
@@ -431,7 +441,7 @@ async def tiktok(interaction: discord.Interaction, link: str):
             failed += 1
 
     await interaction.followup.send(
-        f"Wysłano link do TikToka!\n✅ Wysłano: **{sent}**\n❌ Zablokowane PV: **{failed}**",
+        f"Wysłano wiadomość i link do TikToka!\n✅ Wysłano: **{sent}**\n❌ Zablokowane PV: **{failed}**",
         ephemeral=True
     )
 
