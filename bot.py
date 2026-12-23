@@ -246,8 +246,8 @@ class ApplicationReviewView(discord.ui.View):
                 await member.send(
                     f"🎉 Twoje podanie na **{sub['nazwa']}** na serwerze **{guild.name}** zostało **PRZYJĘTE**!"
                 )
-            except (discord.Forbidden, discord.HTTPException):
-                pass
+            except (discord.Forbidden, discord.HTTPException) as e:
+                print(f"[PV APP ACCEPT ERROR] {member} ({member.id}): {e}")
 
         for child in self.children:
             child.disabled = True
@@ -285,8 +285,8 @@ class ApplicationReviewView(discord.ui.View):
                 await member.send(
                     f"😔 Twoje podanie na **{sub['nazwa']}** na serwerze **{guild.name}** zostało **ODRZUCONE**."
                 )
-            except (discord.Forbidden, discord.HTTPException):
-                pass
+            except (discord.Forbidden, discord.HTTPException) as e:
+                print(f"[PV APP REJECT ERROR] {member} ({member.id}): {e}")
 
         for child in self.children:
             child.disabled = True
@@ -446,8 +446,12 @@ async def testaktywnosci(interaction: discord.Interaction, wiadomosc: str):
         try:
             await member.send(embed=dm_embed, view=ActivityButtonView())
             sent += 1
-            await asyncio.sleep(1.2)
-        except (discord.Forbidden, discord.HTTPException):
+            await asyncio.sleep(2.0)
+        except discord.Forbidden as e:
+            print(f"[PV BLOCKED] {member} ({member.id}): {e.code} - {e.text}")
+            failed += 1
+        except discord.HTTPException as e:
+            print(f"[PV HTTP ERROR] {member} ({member.id}): {e.status} / {e.code} - {e.text}")
             failed += 1
 
     await interaction.followup.send(
@@ -488,8 +492,12 @@ async def tiktok(interaction: discord.Interaction, wiadomosc: str, link: str):
                 f"{wiadomosc}\n{link}\n*(Serwer: **{guild.name}**)*"
             )
             sent += 1
-            await asyncio.sleep(1.2)
-        except (discord.Forbidden, discord.HTTPException):
+            await asyncio.sleep(2.0)
+        except discord.Forbidden as e:
+            print(f"[PV BLOCKED] {member} ({member.id}): {e.code} - {e.text}")
+            failed += 1
+        except discord.HTTPException as e:
+            print(f"[PV HTTP ERROR] {member} ({member.id}): {e.status} / {e.code} - {e.text}")
             failed += 1
 
     await interaction.followup.send(
@@ -556,8 +564,12 @@ async def wiadomosc(
             try:
                 await member.send(embed=embed)
                 sent += 1
-                await asyncio.sleep(1.2)
-            except (discord.Forbidden, discord.HTTPException):
+                await asyncio.sleep(2.0)
+            except discord.Forbidden as e:
+                print(f"[PV BLOCKED] {member} ({member.id}): {e.code} - {e.text}")
+                failed += 1
+            except discord.HTTPException as e:
+                print(f"[PV HTTP ERROR] {member} ({member.id}): {e.status} / {e.code} - {e.text}")
                 failed += 1
 
     if gdzie.value == "kanal":
