@@ -2,6 +2,7 @@ import os
 import json
 import sqlite3
 import asyncio
+import datetime
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -14,26 +15,45 @@ APPS_FILE = os.path.join(DATA_DIR, "applications.json")
 
 activity_lock = asyncio.Lock()
 
-# --- KOLORY DO WYBORU ---
+# --- SPÓJNY NIEBIESKI MOTYW ---
+BLUE_PRIMARY = discord.Color.from_rgb(37, 99, 235)   # mocny, czysty niebieski
+BLUE_DARK = discord.Color.from_rgb(30, 58, 138)      # ciemny granat
+BLUE_LIGHT = discord.Color.from_rgb(56, 189, 248)    # jasny błękit
+
 COLOR_CHOICES = [
-    app_commands.Choice(name="Czerwony", value="red"),
-    app_commands.Choice(name="Niebieski", value="blue"),
+    app_commands.Choice(name="Niebieski (domyślny)", value="blue"),
+    app_commands.Choice(name="Błękitny", value="light_blue"),
+    app_commands.Choice(name="Granatowy", value="dark_blue"),
     app_commands.Choice(name="Zielony", value="green"),
-    app_commands.Choice(name="Złoty", value="gold"),
-    app_commands.Choice(name="Fioletowy", value="purple"),
-    app_commands.Choice(name="Czarny / Ciemny", value="dark"),
+    app_commands.Choice(name="Czerwony", value="red"),
+    app_commands.Choice(name="Ciemny", value="dark"),
 ]
 
 def get_discord_color(color_name: str | None) -> discord.Color:
     mapping = {
-        "red": discord.Color.red(),
-        "blue": discord.Color.blue(),
+        "blue": BLUE_PRIMARY,
+        "light_blue": BLUE_LIGHT,
+        "dark_blue": BLUE_DARK,
         "green": discord.Color.green(),
-        "gold": discord.Color.gold(),
-        "purple": discord.Color.purple(),
+        "red": discord.Color.red(),
         "dark": discord.Color.from_rgb(30, 31, 34),
     }
-    return mapping.get(color_name or "blue", discord.Color.blue())
+    return mapping.get(color_name or "blue", BLUE_PRIMARY)
+
+def apply_guild_branding(embed: discord.Embed, guild: discord.Guild | None, footer_extra: str | None = None):
+    if guild:
+        if guild.icon:
+            embed.set_author(name=guild.name, icon_url=guild.icon.url)
+        else:
+            embed.set_author(name=guild.name)
+        footer_text = f"{guild.name}"
+        if footer_extra:
+            footer_text = f"{footer_extra} • {guild.name}"
+        embed.set_footer(text=footer_text, icon_url=guild.icon.url if guild.icon else None)
+    elif footer_extra:
+        embed.set_footer(text=footer_extra)
+    embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
+    return embed
 
 # --- BAZA DANYCH SQLITE DLA AKTYWNOŚCI ---
 def init_db():
@@ -46,9 +66,14 @@ def init_db():
                 title TEXT,
                 text TEXT,
                 color TEXT,
-                image_url TEXT
+                image_url TEXT,
+                started_at INTEGER DEFAULT 0
             )
         """)
+        existing_cols = [r[1] for r in conn.execute("PRAGMA table_info(activity_state)").fetchall()]
+        if "started_at" not in existing_cols:
+            conn.execute("ALTER TABLE activity_state ADD COLUMN started_at INTEGER DEFAULT 0")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS activity_users (
                 guild_id INTEGER,
@@ -58,27 +83,38 @@ def init_db():
         """)
         conn.commit()
 
-def set_activity_state(guild_id: int, channel_id: int, message_id: int, title: str, text: str, color: str, image_url: str | None, reset_users: bool = True):
+def set_activity_state(
+    guild_id: int,
+    channel_id: int,
+    message_id: int,
+    title: str,
+    text: str,
+    color: str,
+    image_url: str | None,
+    started_at: int = 0,
+    reset_users: bool = True
+):
     with sqlite3.connect(DB_FILE) as conn:
         if reset_users:
             conn.execute("DELETE FROM activity_users WHERE guild_id = ?", (guild_id,))
         conn.execute("""
-            INSERT INTO activity_state (guild_id, channel_id, message_id, title, text, color, image_url)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO activity_state (guild_id, channel_id, message_id, title, text, color, image_url, started_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 channel_id=excluded.channel_id,
                 message_id=excluded.message_id,
                 title=excluded.title,
                 text=excluded.text,
                 color=excluded.color,
-                image_url=excluded.image_url
-        """, (guild_id, channel_id, message_id, title, text, color, image_url))
+                image_url=excluded.image_url,
+                started_at=excluded.started_at
+        """, (guild_id, channel_id, message_id, title, text, color, image_url, started_at))
         conn.commit()
 
 def get_activity_state(guild_id: int) -> dict | None:
     with sqlite3.connect(DB_FILE) as conn:
         row = conn.execute(
-            "SELECT guild_id, channel_id, message_id, title, text, color, image_url FROM activity_state WHERE guild_id = ?",
+            "SELECT guild_id, channel_id, message_id, title, text, color, image_url, started_at FROM activity_state WHERE guild_id = ?",
             (guild_id,)
         ).fetchone()
     if not row:
@@ -87,19 +123,14 @@ def get_activity_state(guild_id: int) -> dict | None:
         "guild_id": row[0],
         "channel_id": row[1],
         "message_id": row[2],
-        "title": row[3] or "Sprawdzanie aktywności",
+        "title": row[3] or "TEST AKTYWNOŚCI",
         "text": row[4] or "",
-        "color": row[5] or "green",
-        "image_url": row[6]
+        "color": row[5] or "blue",
+        "image_url": row[6],
+        "started_at": row[7] or 0,
     }
 
-def get_latest_guild_id() -> int | None:
-    with sqlite3.connect(DB_FILE) as conn:
-        row = conn.execute("SELECT guild_id FROM activity_state LIMIT 1").fetchone()
-    return row[0] if row else None
-
 def add_activity_user(guild_id: int, user_id: int) -> tuple[bool, int]:
-    """Zwraca (czy_nowy, laczna_liczba)."""
     with sqlite3.connect(DB_FILE) as conn:
         cursor = conn.execute(
             "INSERT OR IGNORE INTO activity_users (guild_id, user_id) VALUES (?, ?)",
@@ -114,7 +145,6 @@ def add_activity_user(guild_id: int, user_id: int) -> tuple[bool, int]:
     return added, total
 
 def bump_activity_count(guild_id: int, amount: int = 1) -> int:
-    """Dodaje sztuczne wpisy (ujemne user_id) do licznika aktywności."""
     with sqlite3.connect(DB_FILE) as conn:
         row = conn.execute(
             "SELECT MIN(user_id) FROM activity_users WHERE guild_id = ?",
@@ -170,15 +200,36 @@ def save_apps(data):
     with open(APPS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
-def build_activity_embed(title: str, text: str, total: int, color_name: str = "green", image_url: str | None = None) -> discord.Embed:
+# --- CZYSTY, NIEBIESKI EMBED AKTYWNOŚCI (BEZ PASKA POSTĘPU) ---
+def build_activity_embed(
+    guild: discord.Guild | None,
+    title: str,
+    text: str,
+    total: int,
+    color_name: str = "blue",
+    image_url: str | None = None,
+    started_at: int = 0
+) -> discord.Embed:
+    time_line = f"\n⏱️ Rozpoczęto: <t:{started_at}:R>" if started_at else ""
+
     embed = discord.Embed(
-        title=title or "Sprawdzanie aktywności",
-        description=text or "Kliknij przycisk poniżej, aby potwierdzić aktywność!",
+        title=f"⚡ {title or 'TEST AKTYWNOŚCI'}",
+        description=(
+            f"> {text or 'Kliknij przycisk poniżej, aby potwierdzić swoją aktywność!'}"
+            f"{time_line}"
+        ),
         color=get_discord_color(color_name)
     )
+
+    embed.add_field(name="👥 Potwierdziło", value=f"**`{total}`** osób", inline=True)
+    embed.add_field(name="📡 Status", value="**🟢 Aktywny**", inline=True)
+
+    if guild and guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
     if image_url:
         embed.set_image(url=image_url)
-    embed.set_footer(text=f"Łącznie potwierdzono: {total} osób")
+
+    apply_guild_branding(embed, guild, footer_extra=f"Łącznie potwierdzono: {total} osób")
     return embed
 
 async def update_activity_channel_message(guild_id: int):
@@ -186,13 +237,20 @@ async def update_activity_channel_message(guild_id: int):
     if not state or not state["channel_id"] or not state["message_id"]:
         return
     try:
+        guild = bot.get_guild(guild_id)
         channel = bot.get_channel(state["channel_id"]) or await bot.fetch_channel(state["channel_id"])
         msg = await channel.fetch_message(state["message_id"])
         total = get_activity_count(guild_id)
         embed = build_activity_embed(
-            state["title"], state["text"], total, state["color"], state["image_url"]
+            guild,
+            state["title"],
+            state["text"],
+            total,
+            state["color"],
+            state["image_url"],
+            state["started_at"]
         )
-        await msg.edit(embed=embed, view=ActivityButtonView(guild_id))
+        await msg.edit(embed=embed, view=ActivityButtonView(guild_id, total))
     except Exception as e:
         print(f"Błąd aktualizacji embeda aktywności: {e}")
 
@@ -203,14 +261,15 @@ intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# --- WIDOK: PRZYCISK AKTYWNOŚCI (DM + KANAŁ) ---
+# --- WIDOK: PRZYCISK AKTYWNOŚCI Z LICZNIKIEM NA ŻYWO ---
 class ActivityButtonView(discord.ui.View):
-    def __init__(self, guild_id: int | None = None):
+    def __init__(self, guild_id: int | None = None, count: int = 0):
         super().__init__(timeout=None)
         cid = f"activity_check_btn:{guild_id}" if guild_id else "activity_check_btn"
+        label = f"Potwierdź aktywność ({count})" if count > 0 else "Potwierdź aktywność"
         btn = discord.ui.Button(
-            label="Kliknij aktywność",
-            style=discord.ButtonStyle.success,
+            label=label,
+            style=discord.ButtonStyle.primary,
             custom_id=cid,
             emoji="✅"
         )
@@ -219,19 +278,10 @@ class ActivityButtonView(discord.ui.View):
 
     async def check_activity(self, interaction: discord.Interaction):
         async with activity_lock:
-            custom_id = interaction.data.get("custom_id", "")
-            guild_id = None
-            if ":" in custom_id:
-                try:
-                    guild_id = int(custom_id.split(":")[1])
-                except ValueError:
-                    guild_id = None
-            if guild_id is None:
-                guild_id = interaction.guild_id or get_latest_guild_id()
-
+            guild_id = interaction.guild_id
             if not guild_id:
                 await interaction.response.send_message(
-                    "Nie znaleziono aktywnego testu aktywności.", ephemeral=True
+                    "Ten przycisk działa wyłącznie na kanale serwera.", ephemeral=True
                 )
                 return
 
@@ -240,35 +290,31 @@ class ActivityButtonView(discord.ui.View):
 
             if not added:
                 await interaction.response.send_message(
-                    f"Już wcześniej potwierdziłeś swoją aktywność! Łącznie potwierdziło: **{total}** osób.",
+                    f"Już wcześniej potwierdziłeś swoją aktywność! Aktualny wynik: **{total}** osób.",
                     ephemeral=True
                 )
                 return
 
-            # Jeśli kliknięto na PV (DM)
-            if interaction.guild is None:
-                for child in self.children:
-                    child.disabled = True
-                    child.label = "Aktywność potwierdzona"
-                await interaction.response.edit_message(view=self)
-                await interaction.followup.send(
-                    f"Dzięki! Twoja aktywność została zapisana. Łącznie potwierdziło już: **{total}** osób.",
-                    ephemeral=True
+            state = get_activity_state(guild_id)
+            if state:
+                embed = build_activity_embed(
+                    interaction.guild,
+                    state["title"],
+                    state["text"],
+                    total,
+                    state["color"],
+                    state["image_url"],
+                    state["started_at"]
                 )
-                await update_activity_channel_message(guild_id)
+                await interaction.response.edit_message(embed=embed, view=ActivityButtonView(guild_id, total))
             else:
-                state = get_activity_state(guild_id)
-                if state:
-                    embed = build_activity_embed(
-                        state["title"], state["text"], total, state["color"], state["image_url"]
-                    )
-                    await interaction.response.edit_message(embed=embed, view=ActivityButtonView(guild_id))
-                else:
-                    await interaction.response.defer(ephemeral=True)
-                await interaction.followup.send(
-                    f"Dzięki! Twoja aktywność została zapisana. Łącznie potwierdziło już: **{total}** osób.",
-                    ephemeral=True
-                )
+                await interaction.response.defer(ephemeral=True)
+
+            await interaction.followup.send(
+                f"Dzięki {interaction.user.mention}! Twoja aktywność została zapisana.\n"
+                f"👥 Łącznie potwierdziło już: **{total}** osób.",
+                ephemeral=True
+            )
 
 # --- WIDOK: ZAMKNIĘCIE TICKETU ---
 class CloseTicketView(discord.ui.View):
@@ -326,13 +372,20 @@ class TicketSetupView(discord.ui.View):
         )
 
         embed = discord.Embed(
-            title="Nowy Ticket",
-            description=f"Cześć {interaction.user.mention}! Opisz swoją sprawę, administracja wkrótce odpowie.",
-            color=discord.Color.blue()
+            title="📩 Nowy Ticket",
+            description=(
+                f"> Cześć {interaction.user.mention}!\n"
+                "Opisz swoją sprawę poniżej, a administracja wkrótce się z Tobą skontaktuje."
+            ),
+            color=BLUE_PRIMARY
         )
-        await ticket_channel.send(embed=embed, view=CloseTicketView())
+        embed.add_field(name="Autor", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
+        embed.add_field(name="Status", value="🟢 Otwarty", inline=True)
+        apply_guild_branding(embed, guild, footer_extra="System Ticketów")
+
+        await ticket_channel.send(content=interaction.user.mention, embed=embed, view=CloseTicketView())
         await interaction.response.send_message(
-            f"Twój ticket został utworzony: {ticket_channel.mention}", ephemeral=True
+            f"✅ Twój ticket został utworzony: {ticket_channel.mention}", ephemeral=True
         )
 
 # --- PRZYCISKI PRZYJMIJ / ODRZUĆ PODANIE (DLA ADMINA) ---
@@ -370,14 +423,6 @@ class ApplicationReviewView(discord.ui.View):
             except discord.Forbidden:
                 role_info = "\n⚠️ Nie udało się nadać roli (sprawdź hierarchię ról bota!)."
 
-        if member:
-            try:
-                await member.send(
-                    f"🎉 Twoje podanie na **{sub['nazwa']}** na serwerze **{guild.name}** zostało **PRZYJĘTE**!"
-                )
-            except (discord.Forbidden, discord.HTTPException) as e:
-                print(f"[PV APP ACCEPT ERROR] {member} ({member.id}): {e}")
-
         for child in self.children:
             child.disabled = True
 
@@ -406,16 +451,6 @@ class ApplicationReviewView(discord.ui.View):
         if not sub:
             await interaction.response.send_message("Nie znaleziono danych tego podania.", ephemeral=True)
             return
-
-        guild = interaction.guild
-        member = guild.get_member(sub["user_id"])
-        if member:
-            try:
-                await member.send(
-                    f"😔 Twoje podanie na **{sub['nazwa']}** na serwerze **{guild.name}** zostało **ODRZUCONE**."
-                )
-            except (discord.Forbidden, discord.HTTPException) as e:
-                print(f"[PV APP REJECT ERROR] {member} ({member.id}): {e}")
 
         for child in self.children:
             child.disabled = True
@@ -459,17 +494,22 @@ class ApplicationModal(discord.ui.Modal):
         role_id = self.position_data.get("role_id")
 
         embed = discord.Embed(
-            title=f"Nowe podanie: {self.position_data['label']}",
-            color=discord.Color.gold()
+            title=f"📝 Nowe podanie: {self.position_data['label']}",
+            color=BLUE_PRIMARY
         )
-        embed.set_author(
-            name=f"{interaction.user} ({interaction.user.id})",
-            icon_url=interaction.user.display_avatar.url
+        embed.set_thumbnail(url=interaction.user.display_avatar.url)
+        embed.add_field(
+            name="Kandydat",
+            value=f"{interaction.user.mention} (`{interaction.user.id}`)",
+            inline=False
         )
         for label, ti in self.inputs:
             embed.add_field(name=label, value=ti.value, inline=False)
-        if role_id:
-            embed.set_footer(text=f"Rola do nadania: ID {role_id}")
+        apply_guild_branding(
+            embed,
+            interaction.guild,
+            footer_extra=f"Rola ID: {role_id}" if role_id else "Brak przypisanej roli"
+        )
 
         log_msg = await log_channel.send(embed=embed, view=ApplicationReviewView())
 
@@ -482,7 +522,7 @@ class ApplicationModal(discord.ui.Modal):
         save_apps(apps)
 
         await interaction.response.send_message(
-            f"✅ Twoje podanie na **{self.position_data['label']}** zostało wysłane! Otrzymasz wiadomość na PV po rozpatrzeniu.",
+            f"✅ Twoje podanie na **{self.position_data['label']}** zostało wysłane! Administracja wkrótce je sprawdzi.",
             ephemeral=True
         )
 
@@ -551,7 +591,8 @@ async def on_ready():
     with sqlite3.connect(DB_FILE) as conn:
         guild_ids = [r[0] for r in conn.execute("SELECT guild_id FROM activity_state").fetchall()]
     for gid in guild_ids:
-        bot.add_view(ActivityButtonView(gid))
+        total = get_activity_count(gid)
+        bot.add_view(ActivityButtonView(gid, total))
 
     try:
         synced = await bot.tree.sync()
@@ -560,18 +601,19 @@ async def on_ready():
         print(f"Błąd synchronizacji komend: {e}")
 
 # --- KOMENDA: /activitycheck ---
-@bot.tree.command(name="activitycheck", description="Wysyła spersonalizowany test aktywności z trwałym zapisem w bazie danych")
+@bot.tree.command(name="activitycheck", description="Wysyła niebieski panel testu aktywności")
 @app_commands.describe(
-    wiadomosc="Treść wiadomości na kanale i na PV",
-    gdzie="Gdzie wysłać test aktywności?",
-    tytul="Własny tytuł embeda (opcjonalnie)",
-    kolor="Kolor ramki embeda (opcjonalnie)",
+    wiadomosc="Treść wiadomości na panelu aktywności",
+    tytul="Własny tytuł panelu",
+    ping="Kogo spingować nad wiadomością?",
+    kolor="Kolor ramki (domyślnie niebieski)",
     zdjecie="Opcjonalne zdjęcie/baner do załączenia"
 )
 @app_commands.choices(
-    gdzie=[
-        app_commands.Choice(name="Ten kanał + PV do wszystkich", value="oba"),
-        app_commands.Choice(name="Tylko ten kanał", value="kanal"),
+    ping=[
+        app_commands.Choice(name="Bez pingu", value="none"),
+        app_commands.Choice(name="@everyone", value="everyone"),
+        app_commands.Choice(name="@here", value="here"),
     ],
     kolor=COLOR_CHOICES
 )
@@ -579,15 +621,15 @@ async def on_ready():
 async def activitycheck(
     interaction: discord.Interaction,
     wiadomosc: str,
-    gdzie: app_commands.Choice[str] | None = None,
-    tytul: str = "Sprawdzanie aktywności",
+    tytul: str = "TEST AKTYWNOŚCI",
+    ping: app_commands.Choice[str] | None = None,
     kolor: app_commands.Choice[str] | None = None,
     zdjecie: discord.Attachment | None = None
 ):
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
-    color_val = kolor.value if kolor else "green"
-    mode = gdzie.value if gdzie else "oba"
+    color_val = kolor.value if kolor else "blue"
+    started_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     image_url = None
 
     if zdjecie is not None:
@@ -597,9 +639,16 @@ async def activitycheck(
             await interaction.followup.send("Załączony plik musi być zdjęciem lub GIF-em!", ephemeral=True)
             return
 
-    embed = build_activity_embed(tytul, wiadomosc, 0, color_val, image_url)
-    view = ActivityButtonView(guild.id)
-    channel_msg = await interaction.channel.send(embed=embed, view=view)
+    ping_text = None
+    if ping:
+        if ping.value == "everyone":
+            ping_text = "@everyone"
+        elif ping.value == "here":
+            ping_text = "@here"
+
+    embed = build_activity_embed(guild, tytul, wiadomosc, 0, color_val, image_url, started_ts)
+    view = ActivityButtonView(guild.id, 0)
+    channel_msg = await interaction.channel.send(content=ping_text, embed=embed, view=view)
 
     set_activity_state(
         guild_id=guild.id,
@@ -609,42 +658,12 @@ async def activitycheck(
         text=wiadomosc,
         color=color_val,
         image_url=image_url,
+        started_at=started_ts,
         reset_users=True
     )
     bot.add_view(view)
 
-    sent = 0
-    failed = 0
-    if mode == "oba":
-        dm_embed = discord.Embed(
-            title=tytul,
-            description=f"{wiadomosc}\n\n*(Serwer: **{guild.name}**)*",
-            color=get_discord_color(color_val)
-        )
-        if image_url:
-            dm_embed.set_image(url=image_url)
-
-        for member in guild.members:
-            if member.bot:
-                continue
-            try:
-                await member.send(embed=dm_embed, view=ActivityButtonView(guild.id))
-                sent += 1
-                await asyncio.sleep(2.0)
-            except discord.Forbidden as e:
-                print(f"[PV BLOCKED] {member} ({member.id}): {e.code} - {e.text}")
-                failed += 1
-            except discord.HTTPException as e:
-                print(f"[PV HTTP ERROR] {member} ({member.id}): {e.status} / {e.code} - {e.text}")
-                failed += 1
-
-    if mode == "kanal":
-        await interaction.followup.send("✅ Test aktywności został wysłany na ten kanał!", ephemeral=True)
-    else:
-        await interaction.followup.send(
-            f"✅ Test aktywności wysłany na kanał i rozesłany na PV!\n✅ Wysłano PV: **{sent}**\n❌ Zablokowane PV: **{failed}**",
-            ephemeral=True
-        )
+    await interaction.followup.send("✅ Panel aktywności został wysłany!", ephemeral=True)
 
 # --- KOMENDA: /podbij ---
 @bot.tree.command(name="podbij", description="Podbija licznik aktywności o +1 (lub wybraną liczbę)")
@@ -675,49 +694,70 @@ async def aktywnosc_wyniki(interaction: discord.Interaction):
     guild_id = interaction.guild.id
     count = get_activity_count(guild_id)
     await update_activity_channel_message(guild_id)
-    await interaction.response.send_message(
-        f"📊 Łącznie aktywność potwierdziło: **{count}** osób (licznik na kanale został odświeżony).", ephemeral=True
+
+    embed = discord.Embed(
+        title="📊 Wyniki testu aktywności",
+        description=(
+            f"👥 Potwierdziło: **{count}** osób\n\n"
+            "Licznik na kanale został odświeżony."
+        ),
+        color=BLUE_PRIMARY
     )
+    apply_guild_branding(embed, interaction.guild)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # --- KOMENDA: /tiktok ---
-@bot.tree.command(name="tiktok", description="Wysyła własną wiadomość i link do TikToka każdemu na PV")
+@bot.tree.command(name="tiktok", description="Wysyła niebieskie ogłoszenie o nowym TikToku z przyciskiem-linkiem")
 @app_commands.describe(
-    wiadomosc="Twoja wiadomość, która przyjdzie przed linkiem",
-    link="Link do filmu lub profilu na TikToku"
+    wiadomosc="Twoja wiadomość na ogłoszeniu",
+    link="Link do filmu lub profilu na TikToku",
+    ping="Kogo spingować nad wiadomością?",
+    zdjecie="Opcjonalne zdjęcie/miniaturka do ogłoszenia"
 )
+@app_commands.choices(ping=[
+    app_commands.Choice(name="Bez pingu", value="none"),
+    app_commands.Choice(name="@everyone", value="everyone"),
+    app_commands.Choice(name="@here", value="here"),
+])
 @app_commands.checks.has_permissions(administrator=True)
-async def tiktok(interaction: discord.Interaction, wiadomosc: str, link: str):
+async def tiktok(
+    interaction: discord.Interaction,
+    wiadomosc: str,
+    link: str,
+    ping: app_commands.Choice[str] | None = None,
+    zdjecie: discord.Attachment | None = None
+):
     await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
-
-    sent = 0
-    failed = 0
-
-    for member in guild.members:
-        if member.bot:
-            continue
-        try:
-            await member.send(f"{wiadomosc}\n{link}\n*(Serwer: **{guild.name}**)*")
-            sent += 1
-            await asyncio.sleep(2.0)
-        except discord.Forbidden as e:
-            print(f"[PV BLOCKED] {member} ({member.id}): {e.code} - {e.text}")
-            failed += 1
-        except discord.HTTPException as e:
-            print(f"[PV HTTP ERROR] {member} ({member.id}): {e.status} / {e.code} - {e.text}")
-            failed += 1
-
-    await interaction.followup.send(
-        f"Wysłano wiadomość i link do TikToka!\n✅ Wysłano: **{sent}**\n❌ Zablokowane PV: **{failed}**",
-        ephemeral=True
+    embed = discord.Embed(
+        title="🎵 Nowy TikTok!",
+        description=f"> {wiadomosc}\n\n🔗 **Link:** {link}",
+        color=BLUE_PRIMARY
     )
+    if zdjecie is not None and zdjecie.content_type and zdjecie.content_type.startswith("image/"):
+        embed.set_image(url=zdjecie.url)
+    apply_guild_branding(embed, interaction.guild, footer_extra="TikTok")
+
+    ping_text = None
+    if ping:
+        if ping.value == "everyone":
+            ping_text = "@everyone"
+        elif ping.value == "here":
+            ping_text = "@here"
+
+    view = discord.ui.View()
+    if link.startswith(("http://", "https://")):
+        view.add_item(discord.ui.Button(label="Otwórz na TikToku", url=link, emoji="🎬"))
+
+    await interaction.channel.send(content=ping_text, embed=embed, view=view)
+    await interaction.followup.send("✅ Ogłoszenie z TikTokiem zostało wysłane na ten kanał!", ephemeral=True)
 
 # --- KOMENDA: /ticketsetup ---
-@bot.tree.command(name="ticketsetup", description="Wysyła spersonalizowany panel do otwierania ticketów na tym kanale")
+@bot.tree.command(name="ticketsetup", description="Wysyła niebieski panel do otwierania ticketów na tym kanale")
 @app_commands.describe(
     tytul="Tytuł panelu ticketów",
     opis="Opis na panelu ticketów",
-    kolor="Kolor ramki embeda"
+    kolor="Kolor ramki (domyślnie niebieski)",
+    baner="Opcjonalny baner/zdjęcie na panelu"
 )
 @app_commands.choices(kolor=COLOR_CHOICES)
 @app_commands.checks.has_permissions(administrator=True)
@@ -725,30 +765,35 @@ async def ticketsetup(
     interaction: discord.Interaction,
     tytul: str = "System Ticketów",
     opis: str = "Potrzebujesz pomocy lub masz sprawę do administracji?\nKliknij przycisk poniżej, aby utworzyć prywatny kanał.",
-    kolor: app_commands.Choice[str] | None = None
+    kolor: app_commands.Choice[str] | None = None,
+    baner: discord.Attachment | None = None
 ):
     embed = discord.Embed(
-        title=tytul,
-        description=opis,
+        title=f"🎫 {tytul}",
+        description=f"> {opis}",
         color=get_discord_color(kolor.value if kolor else "blue")
     )
+    if baner is not None and baner.content_type and baner.content_type.startswith("image/"):
+        embed.set_image(url=baner.url)
+    apply_guild_branding(embed, interaction.guild, footer_extra="Pomoc")
+
     await interaction.channel.send(embed=embed, view=TicketSetupView())
     await interaction.response.send_message("✅ Panel ticketów został wysłany!", ephemeral=True)
 
 # --- KOMENDA: /wiadomosc ---
-@bot.tree.command(name="wiadomosc", description="Wysyła spersonalizowaną wiadomość (z tytułem, kolorem i zdjęciem)")
+@bot.tree.command(name="wiadomosc", description="Wysyła niebieskie ogłoszenie (z tytułem, kolorem, zdjęciem i pingiem)")
 @app_commands.describe(
     tresc="Treść wiadomości dla użytkowników",
-    gdzie="Gdzie wysłać wiadomość?",
     tytul="Opcjonalny tytuł embeda",
-    kolor="Kolor ramki embeda",
+    ping="Kogo spingować nad wiadomością?",
+    kolor="Kolor ramki (domyślnie niebieski)",
     zdjecie="Opcjonalne zdjęcie lub GIF do załączenia"
 )
 @app_commands.choices(
-    gdzie=[
-        app_commands.Choice(name="Tylko ten kanał", value="kanal"),
-        app_commands.Choice(name="Tylko PV do wszystkich", value="pv"),
-        app_commands.Choice(name="Ten kanał + PV do wszystkich", value="oba")
+    ping=[
+        app_commands.Choice(name="Bez pingu", value="none"),
+        app_commands.Choice(name="@everyone", value="everyone"),
+        app_commands.Choice(name="@here", value="here"),
     ],
     kolor=COLOR_CHOICES
 )
@@ -756,20 +801,18 @@ async def ticketsetup(
 async def wiadomosc(
     interaction: discord.Interaction,
     tresc: str,
-    gdzie: app_commands.Choice[str],
     tytul: str | None = None,
+    ping: app_commands.Choice[str] | None = None,
     kolor: app_commands.Choice[str] | None = None,
     zdjecie: discord.Attachment | None = None
 ):
     await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
-
     embed = discord.Embed(
         title=tytul,
-        description=tresc,
+        description=f"> {tresc}",
         color=get_discord_color(kolor.value if kolor else "blue")
     )
-    embed.set_footer(text=f"Wysłane z serwera: {guild.name}")
+    apply_guild_branding(embed, interaction.guild, footer_extra="Ogłoszenie")
 
     if zdjecie is not None:
         if zdjecie.content_type and zdjecie.content_type.startswith("image/"):
@@ -778,38 +821,15 @@ async def wiadomosc(
             await interaction.followup.send("Załączony plik musi być zdjęciem lub GIF-em!", ephemeral=True)
             return
 
-    if gdzie.value in ("kanal", "oba"):
-        await interaction.channel.send(embed=embed)
+    ping_text = None
+    if ping:
+        if ping.value == "everyone":
+            ping_text = "@everyone"
+        elif ping.value == "here":
+            ping_text = "@here"
 
-    sent = 0
-    failed = 0
-    if gdzie.value in ("pv", "oba"):
-        for member in guild.members:
-            if member.bot:
-                continue
-            try:
-                await member.send(embed=embed)
-                sent += 1
-                await asyncio.sleep(2.0)
-            except discord.Forbidden as e:
-                print(f"[PV BLOCKED] {member} ({member.id}): {e.code} - {e.text}")
-                failed += 1
-            except discord.HTTPException as e:
-                print(f"[PV HTTP ERROR] {member} ({member.id}): {e.status} / {e.code} - {e.text}")
-                failed += 1
-
-    if gdzie.value == "kanal":
-        await interaction.followup.send("✅ Wiadomość została wysłana na ten kanał!", ephemeral=True)
-    elif gdzie.value == "pv":
-        await interaction.followup.send(
-            f"Zakończono wysyłkę na PV!\n✅ Wysłano: **{sent}**\n❌ Zablokowane PV: **{failed}**",
-            ephemeral=True
-        )
-    else:
-        await interaction.followup.send(
-            f"✅ Wysłano na kanał i na PV!\n✅ PV wysłane: **{sent}**\n❌ Zablokowane PV: **{failed}**",
-            ephemeral=True
-        )
+    await interaction.channel.send(content=ping_text, embed=embed)
+    await interaction.followup.send("✅ Wiadomość została wysłana na ten kanał!", ephemeral=True)
 
 # --- KOMENDA: /podanie_dodaj ---
 @bot.tree.command(name="podanie_dodaj", description="Dodaje własne stanowisko do podań z dowolnymi pytaniami (1-5)")
@@ -888,7 +908,7 @@ async def podanie_lista(interaction: discord.Interaction):
         await interaction.response.send_message("Brak dodanych stanowisk. Użyj `/podanie_dodaj`.", ephemeral=True)
         return
 
-    embed = discord.Embed(title="Zapisane stanowiska podań", color=discord.Color.blue())
+    embed = discord.Embed(title="📋 Zapisane stanowiska podań", color=BLUE_PRIMARY)
     for key, data in positions.items():
         role_txt = f"<@&{data['role_id']}>" if data.get("role_id") else "brak"
         q_list = "\n".join([f"• {q['label']}" for q in data["questions"]])
@@ -897,15 +917,16 @@ async def podanie_lista(interaction: discord.Interaction):
             value=f"**Rola:** {role_txt}\n**Pytania:**\n{q_list}",
             inline=False
         )
+    apply_guild_branding(embed, interaction.guild)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # --- KOMENDA: /podaniesetup ---
-@bot.tree.command(name="podaniesetup", description="Wysyła spersonalizowany panel podań z menu wszystkich dodanych stanowisk")
+@bot.tree.command(name="podaniesetup", description="Wysyła niebieski panel podań z menu wszystkich dodanych stanowisk")
 @app_commands.describe(
     kanal_logow="Kanał, na który będą przychodzić wypełnione podania do akceptacji",
     tytul="Tytuł panelu podań",
     opis="Opis na panelu podań",
-    kolor="Kolor ramki embeda",
+    kolor="Kolor ramki (domyślnie niebieski)",
     baner="Opcjonalne zdjęcie/baner na panelu podań"
 )
 @app_commands.choices(kolor=COLOR_CHOICES)
@@ -919,12 +940,13 @@ async def podaniesetup(
     baner: discord.Attachment | None = None
 ):
     embed = discord.Embed(
-        title=tytul,
-        description=opis,
+        title=f"📋 {tytul}",
+        description=f"> {opis}",
         color=get_discord_color(kolor.value if kolor else "blue")
     )
     if baner is not None and baner.content_type and baner.content_type.startswith("image/"):
         embed.set_image(url=baner.url)
+    apply_guild_branding(embed, interaction.guild, footer_extra="Rekrutacja")
 
     panel_msg = await interaction.channel.send(embed=embed, view=ApplicationPanelView())
 
