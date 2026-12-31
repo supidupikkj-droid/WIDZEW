@@ -16,9 +16,9 @@ APPS_FILE = os.path.join(DATA_DIR, "applications.json")
 activity_lock = asyncio.Lock()
 
 # --- SPÓJNY NIEBIESKI MOTYW ---
-BLUE_PRIMARY = discord.Color.from_rgb(37, 99, 235)   # mocny, czysty niebieski
-BLUE_DARK = discord.Color.from_rgb(30, 58, 138)      # ciemny granat
-BLUE_LIGHT = discord.Color.from_rgb(56, 189, 248)    # jasny błękit
+BLUE_PRIMARY = discord.Color.from_rgb(37, 99, 235)
+BLUE_DARK = discord.Color.from_rgb(30, 58, 138)
+BLUE_LIGHT = discord.Color.from_rgb(56, 189, 248)
 
 COLOR_CHOICES = [
     app_commands.Choice(name="Niebieski (domyślny)", value="blue"),
@@ -55,120 +55,171 @@ def apply_guild_branding(embed: discord.Embed, guild: discord.Guild | None, foot
     embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
     return embed
 
-# --- BAZA DANYCH SQLITE DLA AKTYWNOŚCI ---
+# --- BAZA DANYCH SQLITE (KAŻDY TEST POD SWOIM message_id — STARE SIĘ NIE RESETUJĄ) ---
 def init_db():
     with sqlite3.connect(DB_FILE) as conn:
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS activity_state (
-                guild_id INTEGER PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS activity_checks (
+                message_id INTEGER PRIMARY KEY,
+                guild_id INTEGER,
                 channel_id INTEGER,
-                message_id INTEGER,
                 title TEXT,
-                text TEXT,
-                color TEXT,
-                image_url TEXT,
-                started_at INTEGER DEFAULT 0
+                author_id INTEGER,
+                first_user_id INTEGER,
+                target TEXT,
+                ping TEXT,
+                note TEXT
             )
         """)
-        existing_cols = [r[1] for r in conn.execute("PRAGMA table_info(activity_state)").fetchall()]
-        if "started_at" not in existing_cols:
-            conn.execute("ALTER TABLE activity_state ADD COLUMN started_at INTEGER DEFAULT 0")
-
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS activity_users (
-                guild_id INTEGER,
+            CREATE TABLE IF NOT EXISTS activity_check_users (
+                message_id INTEGER,
                 user_id INTEGER,
-                PRIMARY KEY (guild_id, user_id)
+                PRIMARY KEY (message_id, user_id)
             )
         """)
         conn.commit()
 
-def set_activity_state(
+def create_activity_check(
+    message_id: int,
     guild_id: int,
     channel_id: int,
-    message_id: int,
     title: str,
-    text: str,
-    color: str,
-    image_url: str | None,
-    started_at: int = 0,
-    reset_users: bool = True
+    author_id: int,
+    target: str,
+    ping: str,
+    note: str
 ):
     with sqlite3.connect(DB_FILE) as conn:
-        if reset_users:
-            conn.execute("DELETE FROM activity_users WHERE guild_id = ?", (guild_id,))
         conn.execute("""
-            INSERT INTO activity_state (guild_id, channel_id, message_id, title, text, color, image_url, started_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET
-                channel_id=excluded.channel_id,
-                message_id=excluded.message_id,
-                title=excluded.title,
-                text=excluded.text,
-                color=excluded.color,
-                image_url=excluded.image_url,
-                started_at=excluded.started_at
-        """, (guild_id, channel_id, message_id, title, text, color, image_url, started_at))
+            INSERT INTO activity_checks (message_id, guild_id, channel_id, title, author_id, first_user_id, target, ping, note)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
+        """, (message_id, guild_id, channel_id, title, author_id, target, ping, note))
         conn.commit()
 
-def get_activity_state(guild_id: int) -> dict | None:
+def get_activity_check(message_id: int) -> dict | None:
     with sqlite3.connect(DB_FILE) as conn:
         row = conn.execute(
-            "SELECT guild_id, channel_id, message_id, title, text, color, image_url, started_at FROM activity_state WHERE guild_id = ?",
+            "SELECT message_id, guild_id, channel_id, title, author_id, first_user_id, target, ping, note "
+            "FROM activity_checks WHERE message_id = ?",
+            (message_id,)
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "message_id": row[0],
+        "guild_id": row[1],
+        "channel_id": row[2],
+        "title": row[3],
+        "author_id": row[4],
+        "first_user_id": row[5],
+        "target": row[6] or "",
+        "ping": row[7] or "Brak",
+        "note": row[8] or "",
+    }
+
+def get_latest_activity_check(guild_id: int) -> dict | None:
+    with sqlite3.connect(DB_FILE) as conn:
+        row = conn.execute(
+            "SELECT message_id, guild_id, channel_id, title, author_id, first_user_id, target, ping, note "
+            "FROM activity_checks WHERE guild_id = ? ORDER BY message_id DESC LIMIT 1",
             (guild_id,)
         ).fetchone()
     if not row:
         return None
     return {
-        "guild_id": row[0],
-        "channel_id": row[1],
-        "message_id": row[2],
-        "title": row[3] or "TEST AKTYWNOŚCI",
-        "text": row[4] or "",
-        "color": row[5] or "blue",
-        "image_url": row[6],
-        "started_at": row[7] or 0,
+        "message_id": row[0],
+        "guild_id": row[1],
+        "channel_id": row[2],
+        "title": row[3],
+        "author_id": row[4],
+        "first_user_id": row[5],
+        "target": row[6] or "",
+        "ping": row[7] or "Brak",
+        "note": row[8] or "",
     }
 
-def add_activity_user(guild_id: int, user_id: int) -> tuple[bool, int]:
+def add_check_user(message_id: int, user_id: int) -> tuple[bool, int]:
     with sqlite3.connect(DB_FILE) as conn:
         cursor = conn.execute(
-            "INSERT OR IGNORE INTO activity_users (guild_id, user_id) VALUES (?, ?)",
-            (guild_id, user_id)
+            "INSERT OR IGNORE INTO activity_check_users (message_id, user_id) VALUES (?, ?)",
+            (message_id, user_id)
         )
         added = cursor.rowcount > 0
+        # Jeśli to pierwsza osoba, zapisujemy ją w first_user_id
+        if added and user_id > 0:
+            row = conn.execute(
+                "SELECT first_user_id FROM activity_checks WHERE message_id = ?",
+                (message_id,)
+            ).fetchone()
+            if row and row[0] is None:
+                conn.execute(
+                    "UPDATE activity_checks SET first_user_id = ? WHERE message_id = ?",
+                    (user_id, message_id)
+                )
         total = conn.execute(
-            "SELECT COUNT(*) FROM activity_users WHERE guild_id = ?",
-            (guild_id,)
+            "SELECT COUNT(*) FROM activity_check_users WHERE message_id = ?",
+            (message_id,)
         ).fetchone()[0]
         conn.commit()
     return added, total
 
-def bump_activity_count(guild_id: int, amount: int = 1) -> int:
+def bump_check_count(message_id: int, amount: int = 1) -> int:
     with sqlite3.connect(DB_FILE) as conn:
         row = conn.execute(
-            "SELECT MIN(user_id) FROM activity_users WHERE guild_id = ?",
-            (guild_id,)
+            "SELECT MIN(user_id) FROM activity_check_users WHERE message_id = ?",
+            (message_id,)
         ).fetchone()
         current_min = row[0] if (row and row[0] is not None and row[0] < 0) else 0
         for i in range(1, amount + 1):
             conn.execute(
-                "INSERT INTO activity_users (guild_id, user_id) VALUES (?, ?)",
-                (guild_id, current_min - i)
+                "INSERT INTO activity_check_users (message_id, user_id) VALUES (?, ?)",
+                (message_id, current_min - i)
             )
         total = conn.execute(
-            "SELECT COUNT(*) FROM activity_users WHERE guild_id = ?",
-            (guild_id,)
+            "SELECT COUNT(*) FROM activity_check_users WHERE message_id = ?",
+            (message_id,)
         ).fetchone()[0]
         conn.commit()
     return total
 
-def get_activity_count(guild_id: int) -> int:
+def get_check_count(message_id: int) -> int:
     with sqlite3.connect(DB_FILE) as conn:
         return conn.execute(
-            "SELECT COUNT(*) FROM activity_users WHERE guild_id = ?",
-            (guild_id,)
+            "SELECT COUNT(*) FROM activity_check_users WHERE message_id = ?",
+            (message_id,)
         ).fetchone()[0]
+
+# --- FORMAT WIADOMOŚCI JAK NA ZRZUCIE ---
+def build_activity_text(data: dict) -> str:
+    first_txt = f"<@{data['first_user_id']}>" if data.get("first_user_id") else "—"
+    lines = [
+        f"# {data['title'].upper()}",
+        "**ZAZNACZ ✅, JEŚLI JESTEŚ AKTYWNY**",
+        "",
+        f"> Kto robi: <@{data['author_id']}>",
+        f"> Pierwsza osoba: {first_txt}",
+    ]
+    if data.get("target"):
+        lines.append(f"> Cel: {data['target']}")
+    if data.get("ping") and data["ping"] != "Brak":
+        lines.append(f"> Ping: {data['ping']}")
+    if data.get("note"):
+        lines.append(f"> Dopiska: {data['note']}")
+    return "\n".join(lines)
+
+async def refresh_activity_message(message_id: int):
+    data = get_activity_check(message_id)
+    if not data:
+        return
+    try:
+        channel = bot.get_channel(data["channel_id"]) or await bot.fetch_channel(data["channel_id"])
+        msg = await channel.fetch_message(message_id)
+        total = get_check_count(message_id)
+        content = build_activity_text(data)
+        await msg.edit(content=content, view=ActivityCheckView(message_id, total))
+    except Exception as e:
+        print(f"Błąd aktualizacji wiadomości aktywności ({message_id}): {e}")
 
 # --- DOMYŚLNE STANOWISKO NA START ---
 DEFAULT_POSITIONS = {
@@ -200,60 +251,6 @@ def save_apps(data):
     with open(APPS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
-# --- CZYSTY, NIEBIESKI EMBED AKTYWNOŚCI (BEZ PASKA POSTĘPU) ---
-def build_activity_embed(
-    guild: discord.Guild | None,
-    title: str,
-    text: str,
-    total: int,
-    color_name: str = "blue",
-    image_url: str | None = None,
-    started_at: int = 0
-) -> discord.Embed:
-    time_line = f"\n⏱️ Rozpoczęto: <t:{started_at}:R>" if started_at else ""
-
-    embed = discord.Embed(
-        title=f"⚡ {title or 'TEST AKTYWNOŚCI'}",
-        description=(
-            f"> {text or 'Kliknij przycisk poniżej, aby potwierdzić swoją aktywność!'}"
-            f"{time_line}"
-        ),
-        color=get_discord_color(color_name)
-    )
-
-    embed.add_field(name="👥 Potwierdziło", value=f"**`{total}`** osób", inline=True)
-    embed.add_field(name="📡 Status", value="**🟢 Aktywny**", inline=True)
-
-    if guild and guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    if image_url:
-        embed.set_image(url=image_url)
-
-    apply_guild_branding(embed, guild, footer_extra=f"Łącznie potwierdzono: {total} osób")
-    return embed
-
-async def update_activity_channel_message(guild_id: int):
-    state = get_activity_state(guild_id)
-    if not state or not state["channel_id"] or not state["message_id"]:
-        return
-    try:
-        guild = bot.get_guild(guild_id)
-        channel = bot.get_channel(state["channel_id"]) or await bot.fetch_channel(state["channel_id"])
-        msg = await channel.fetch_message(state["message_id"])
-        total = get_activity_count(guild_id)
-        embed = build_activity_embed(
-            guild,
-            state["title"],
-            state["text"],
-            total,
-            state["color"],
-            state["image_url"],
-            state["started_at"]
-        )
-        await msg.edit(embed=embed, view=ActivityButtonView(guild_id, total))
-    except Exception as e:
-        print(f"Błąd aktualizacji embeda aktywności: {e}")
-
 # Intenty
 intents = discord.Intents.default()
 intents.members = True
@@ -261,60 +258,41 @@ intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# --- WIDOK: PRZYCISK AKTYWNOŚCI Z LICZNIKIEM NA ŻYWO ---
-class ActivityButtonView(discord.ui.View):
-    def __init__(self, guild_id: int | None = None, count: int = 0):
+# --- WIDOK: PRZYCISK ✅ 15 POD AKTYWNOŚCIĄ ---
+class ActivityCheckView(discord.ui.View):
+    def __init__(self, message_id: int | None = None, count: int = 0):
         super().__init__(timeout=None)
-        cid = f"activity_check_btn:{guild_id}" if guild_id else "activity_check_btn"
-        label = f"Potwierdź aktywność ({count})" if count > 0 else "Potwierdź aktywność"
+        cid = f"act_btn:{message_id}" if message_id else "act_btn"
         btn = discord.ui.Button(
-            label=label,
+            label=str(count),
             style=discord.ButtonStyle.primary,
             custom_id=cid,
             emoji="✅"
         )
-        btn.callback = self.check_activity
+        btn.callback = self.on_click
         self.add_item(btn)
 
-    async def check_activity(self, interaction: discord.Interaction):
+    async def on_click(self, interaction: discord.Interaction):
         async with activity_lock:
-            guild_id = interaction.guild_id
-            if not guild_id:
+            msg_id = interaction.message.id
+            data = get_activity_check(msg_id)
+            if not data:
                 await interaction.response.send_message(
-                    "Ten przycisk działa wyłącznie na kanale serwera.", ephemeral=True
+                    "Ten test aktywności nie został znaleziony w bazie.", ephemeral=True
                 )
                 return
 
-            user_id = interaction.user.id
-            added, total = add_activity_user(guild_id, user_id)
-
+            added, total = add_check_user(msg_id, interaction.user.id)
             if not added:
                 await interaction.response.send_message(
-                    f"Już wcześniej potwierdziłeś swoją aktywność! Aktualny wynik: **{total}** osób.",
-                    ephemeral=True
+                    f"Już wcześniej zaznaczyłeś aktywność! Łącznie: **{total}**.", ephemeral=True
                 )
                 return
 
-            state = get_activity_state(guild_id)
-            if state:
-                embed = build_activity_embed(
-                    interaction.guild,
-                    state["title"],
-                    state["text"],
-                    total,
-                    state["color"],
-                    state["image_url"],
-                    state["started_at"]
-                )
-                await interaction.response.edit_message(embed=embed, view=ActivityButtonView(guild_id, total))
-            else:
-                await interaction.response.defer(ephemeral=True)
-
-            await interaction.followup.send(
-                f"Dzięki {interaction.user.mention}! Twoja aktywność została zapisana.\n"
-                f"👥 Łącznie potwierdziło już: **{total}** osób.",
-                ephemeral=True
-            )
+            # Odświeżamy dane (żeby złapało first_user_id jeśli to pierwsza osoba)
+            updated_data = get_activity_check(msg_id)
+            content = build_activity_text(updated_data)
+            await interaction.response.edit_message(content=content, view=ActivityCheckView(msg_id, total))
 
 # --- WIDOK: ZAMKNIĘCIE TICKETU ---
 class CloseTicketView(discord.ui.View):
@@ -582,125 +560,142 @@ class ApplicationPanelView(discord.ui.View):
 @bot.event
 async def on_ready():
     init_db()
-    bot.add_view(ActivityButtonView())
     bot.add_view(TicketSetupView())
     bot.add_view(CloseTicketView())
     bot.add_view(ApplicationPanelView())
     bot.add_view(ApplicationReviewView())
 
+    # Przywrócenie działania przycisków dla WSZYSTKICH zapisanych testów aktywności
     with sqlite3.connect(DB_FILE) as conn:
-        guild_ids = [r[0] for r in conn.execute("SELECT guild_id FROM activity_state").fetchall()]
-    for gid in guild_ids:
-        total = get_activity_count(gid)
-        bot.add_view(ActivityButtonView(gid, total))
+        rows = conn.execute("SELECT message_id FROM activity_checks").fetchall()
+    for (msg_id,) in rows:
+        count = get_check_count(msg_id)
+        bot.add_view(ActivityCheckView(msg_id, count))
 
     try:
         synced = await bot.tree.sync()
-        print(f"Zalogowano jako {bot.user} | Zsynchronizowano {len(synced)} komend. | DB: {DB_FILE}")
+        print(f"Zalogowano jako {bot.user} | Zsynchronizowano {len(synced)} komend. | Testów w bazie: {len(rows)} | DB: {DB_FILE}")
     except Exception as e:
         print(f"Błąd synchronizacji komend: {e}")
 
 # --- KOMENDA: /activitycheck ---
-@bot.tree.command(name="activitycheck", description="Wysyła niebieski panel testu aktywności")
+@bot.tree.command(name="activitycheck", description="Wysyła test aktywności w stylu tekstowym z przyciskiem licznika")
 @app_commands.describe(
-    wiadomosc="Treść wiadomości na panelu aktywności",
-    tytul="Własny tytuł panelu",
-    ping="Kogo spingować nad wiadomością?",
-    kolor="Kolor ramki (domyślnie niebieski)",
-    zdjecie="Opcjonalne zdjęcie/baner do załączenia"
+    tytul="Nagłówek (np. AKTYWNOŚĆ CHECK 5)",
+    cel="Cel osób (opcjonalnie, np. 20)",
+    ping="Kogo spingować?",
+    dopiska="Dopiska na dole (np. Ostatni dzień roku!)"
 )
 @app_commands.choices(
     ping=[
-        app_commands.Choice(name="Bez pingu", value="none"),
-        app_commands.Choice(name="@everyone", value="everyone"),
-        app_commands.Choice(name="@here", value="here"),
-    ],
-    kolor=COLOR_CHOICES
+        app_commands.Choice(name="@everyone", value="@everyone"),
+        app_commands.Choice(name="@here", value="@here"),
+        app_commands.Choice(name="Brak", value="Brak"),
+    ]
 )
 @app_commands.checks.has_permissions(administrator=True)
 async def activitycheck(
     interaction: discord.Interaction,
-    wiadomosc: str,
-    tytul: str = "TEST AKTYWNOŚCI",
+    tytul: str = "AKTYWNOŚĆ CHECK",
+    cel: str = "",
     ping: app_commands.Choice[str] | None = None,
-    kolor: app_commands.Choice[str] | None = None,
-    zdjecie: discord.Attachment | None = None
+    dopiska: str = ""
 ):
     await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
-    color_val = kolor.value if kolor else "blue"
-    started_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-    image_url = None
+    ping_val = ping.value if ping else "Brak"
 
-    if zdjecie is not None:
-        if zdjecie.content_type and zdjecie.content_type.startswith("image/"):
-            image_url = zdjecie.url
-        else:
-            await interaction.followup.send("Załączony plik musi być zdjęciem lub GIF-em!", ephemeral=True)
-            return
+    temp_data = {
+        "title": tytul,
+        "author_id": interaction.user.id,
+        "first_user_id": None,
+        "target": cel,
+        "ping": ping_val,
+        "note": dopiska,
+    }
+    content = build_activity_text(temp_data)
 
-    ping_text = None
-    if ping:
-        if ping.value == "everyone":
-            ping_text = "@everyone"
-        elif ping.value == "here":
-            ping_text = "@here"
-
-    embed = build_activity_embed(guild, tytul, wiadomosc, 0, color_val, image_url, started_ts)
-    view = ActivityButtonView(guild.id, 0)
-    channel_msg = await interaction.channel.send(content=ping_text, embed=embed, view=view)
-
-    set_activity_state(
-        guild_id=guild.id,
+    # Wysyłamy wiadomość i od razu zapisujemy jej ID w bazie (nie resetuje poprzednich testów!)
+    msg = await interaction.channel.send(content=content, view=ActivityCheckView(0, 0))
+    create_activity_check(
+        message_id=msg.id,
+        guild_id=interaction.guild.id,
         channel_id=interaction.channel.id,
-        message_id=channel_msg.id,
         title=tytul,
-        text=wiadomosc,
-        color=color_val,
-        image_url=image_url,
-        started_at=started_ts,
-        reset_users=True
+        author_id=interaction.user.id,
+        target=cel,
+        ping=ping_val,
+        note=dopiska
     )
+    view = ActivityCheckView(msg.id, 0)
+    await msg.edit(view=view)
     bot.add_view(view)
 
-    await interaction.followup.send("✅ Panel aktywności został wysłany!", ephemeral=True)
+    await interaction.followup.send(
+        f"✅ Test aktywności wysłany! ID wiadomości: `{msg.id}`\nPoprzednie testy nie zostały zresetowane.",
+        ephemeral=True
+    )
 
 # --- KOMENDA: /podbij ---
 @bot.tree.command(name="podbij", description="Podbija licznik aktywności o +1 (lub wybraną liczbę)")
-@app_commands.describe(ile="O ile podbić licznik aktywności? (domyślnie 1)")
+@app_commands.describe(
+    ile="O ile podbić licznik? (domyślnie 1)",
+    id_wiadomosci="Opcjonalne ID wiadomości (jeśli puste, podbije najnowszy test)"
+)
 @app_commands.checks.has_permissions(administrator=True)
-async def podbij(interaction: discord.Interaction, ile: app_commands.Range[int, 1, 100] = 1):
+async def podbij(
+    interaction: discord.Interaction,
+    ile: app_commands.Range[int, 1, 100] = 1,
+    id_wiadomosci: str | None = None
+):
     async with activity_lock:
-        guild_id = interaction.guild.id
-        state = get_activity_state(guild_id)
-        if not state:
+        if id_wiadomosci:
+            try:
+                target_id = int(id_wiadomosci.strip())
+            except ValueError:
+                await interaction.response.send_message("ID wiadomości musi być liczbą.", ephemeral=True)
+                return
+            data = get_activity_check(target_id)
+        else:
+            data = get_latest_activity_check(interaction.guild.id)
+
+        if not data:
             await interaction.response.send_message(
-                "Nie ma aktualnie żadnego aktywnego testu aktywności (użyj najpierw `/activitycheck`).",
+                "Nie znaleziono żadnego testu aktywności (użyj najpierw `/activitycheck`).",
                 ephemeral=True
             )
             return
 
-        total = bump_activity_count(guild_id, ile)
-        await update_activity_channel_message(guild_id)
+        total = bump_check_count(data["message_id"], ile)
+        await refresh_activity_message(data["message_id"])
         await interaction.response.send_message(
-            f"✅ Podbite o **+{ile}**! Łącznie potwierdzono teraz: **{total}** osób.",
+            f"✅ Podbite o **+{ile}** na teście **{data['title']}**! Aktualnie: **{total}**.",
             ephemeral=True
         )
 
 # --- KOMENDA: /aktywnosc_wyniki ---
-@bot.tree.command(name="aktywnosc_wyniki", description="Pokazuje wynik aktywności i odświeża licznik na kanale")
+@bot.tree.command(name="aktywnosc_wyniki", description="Pokazuje wynik najnowszego testu i odświeża przycisk")
+@app_commands.describe(id_wiadomosci="Opcjonalne ID wiadomości")
 @app_commands.checks.has_permissions(administrator=True)
-async def aktywnosc_wyniki(interaction: discord.Interaction):
-    guild_id = interaction.guild.id
-    count = get_activity_count(guild_id)
-    await update_activity_channel_message(guild_id)
+async def aktywnosc_wyniki(interaction: discord.Interaction, id_wiadomosci: str | None = None):
+    if id_wiadomosci:
+        try:
+            data = get_activity_check(int(id_wiadomosci.strip()))
+        except ValueError:
+            await interaction.response.send_message("ID wiadomości musi być liczbą.", ephemeral=True)
+            return
+    else:
+        data = get_latest_activity_check(interaction.guild.id)
+
+    if not data:
+        await interaction.response.send_message("Brak testów aktywności w bazie.", ephemeral=True)
+        return
+
+    count = get_check_count(data["message_id"])
+    await refresh_activity_message(data["message_id"])
 
     embed = discord.Embed(
-        title="📊 Wyniki testu aktywności",
-        description=(
-            f"👥 Potwierdziło: **{count}** osób\n\n"
-            "Licznik na kanale został odświeżony."
-        ),
+        title=f"📊 Wyniki: {data['title']}",
+        description=f"Zaznaczyło: **{count}** osób\nID wiadomości: `{data['message_id']}`",
         color=BLUE_PRIMARY
     )
     apply_guild_branding(embed, interaction.guild)
